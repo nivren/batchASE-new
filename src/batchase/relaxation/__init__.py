@@ -6,6 +6,12 @@ from .optimizable import (
 from .status import SlotStatus, FailReason
 from .ase_utils import batch_to_atoms
 from .linalg import LinalgBackend
+from .gpu_eigh import (
+    get_gpu_eigh_backend,
+    gpu_eigh_batched,
+    gpu_eigh_single,
+    is_gpu_eigh_batched_available,
+)
 from .optimizers import (
     BatchOptimizer,
     BFGS,
@@ -25,6 +31,10 @@ __all__ = [
     "FailReason",
     "batch_to_atoms",
     "LinalgBackend",
+    "get_gpu_eigh_backend",
+    "gpu_eigh_batched",
+    "gpu_eigh_single",
+    "is_gpu_eigh_batched_available",
     "BatchOptimizer",
     "BFGS",
     "BFGSFusedLS",

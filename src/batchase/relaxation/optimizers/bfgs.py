@@ -13,7 +13,7 @@ from typing import Optional, List, Union, Dict
 import torch
 
 from ..optimizable import OptimizableBatch
-from ..cusolver_batched import cusolver_syevj_batched, is_cusolver_batched_available
+from ..gpu_eigh import gpu_eigh_batched, gpu_eigh_single
 from .base import BatchOptimizer
 
 try:
@@ -261,7 +261,7 @@ class _BFGSGpu(BFGS):
                 H_single = self.H[idx]
                 f_single = f_b[idx].squeeze(-1)
 
-                omega, V = torch.linalg.eigh(H_single)
+                omega, V = gpu_eigh_single(H_single)
                 omega_abs = torch.clamp(torch.abs(omega), min=1e-6)
                 scaled = (V.t() @ f_single) / omega_abs
                 dpos_single = V @ scaled
@@ -273,7 +273,7 @@ class _BFGSGpu(BFGS):
                 H_active = self.H[active_idx]
                 f_active = f_b[active_idx]
 
-                omega, V = cusolver_syevj_batched(H_active)
+                omega, V = gpu_eigh_batched(H_active)
                 omega_abs = torch.clamp(torch.abs(omega), min=1e-6)
                 Vt_f = torch.bmm(V.transpose(-1, -2), f_active)
                 scaled = Vt_f / omega_abs.unsqueeze(-1)
@@ -283,7 +283,7 @@ class _BFGSGpu(BFGS):
                 dpos_b[active_idx] = dpos_act
             else:
                 # Full batch fast-path
-                omega, V = cusolver_syevj_batched(self.H)
+                omega, V = gpu_eigh_batched(self.H)
                 omega_abs = torch.clamp(torch.abs(omega), min=1e-6)  # [B, D]
                 Vt_f = torch.bmm(V.transpose(-1, -2), f_b)           # [B, D, 1]
                 scaled = Vt_f / omega_abs.unsqueeze(-1)              # [B, D, 1]
@@ -307,7 +307,7 @@ class _BFGSGpu(BFGS):
 
                 if len(active_in_group) >= 2:
                     sub_H = torch.stack([self.H[i] for i in active_in_group], dim=0)
-                    omega, V = cusolver_syevj_batched(sub_H)
+                    omega, V = gpu_eigh_batched(sub_H)
                     omega_abs = torch.clamp(torch.abs(omega), min=1e-6)
                     f_sub = torch.stack([forces_flat[cur_indices == i] for i in active_in_group], dim=0).unsqueeze(-1)
                     Vt_f = torch.bmm(V.transpose(-1, -2), f_sub)
@@ -316,7 +316,7 @@ class _BFGSGpu(BFGS):
                         dpos_list[idx] = dpos_sub[j]
                 else:
                     i = active_in_group[0]
-                    omega, V = torch.linalg.eigh(self.H[i])
+                    omega, V = gpu_eigh_single(self.H[i])
                     omega_abs = torch.clamp(torch.abs(omega), min=1e-6)
                     f_i = forces_flat[cur_indices == i]
                     dpos_list[i] = (V @ (f_i.t() @ V / omega_abs).t())

@@ -111,6 +111,8 @@ except Exception as e:
 
 def is_cusolver_batched_available() -> bool:
     """Return whether native cuSOLVER syevjBatched is available on this system."""
+    if getattr(torch.version, "hip", None) is not None:
+        return False
     return _IS_AVAILABLE and torch.cuda.is_available()
 
 
