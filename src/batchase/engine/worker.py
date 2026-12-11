@@ -355,8 +355,23 @@ class Worker:
             burst_steps = batch_optimizer.nsteps
             total_steps_in_stage += burst_steps
 
-            # Update step count and detect completed/over-step slots
-            cur_batch_steps = [s + burst_steps for s in cur_batch_steps]
+            # Update step count and detect completed/over-step slots.
+            # BFGSFusedLS uses batched piecewise line search where only structures with
+            # ls_completed=True actually advance positions; use per-structure accepted
+            # step deltas (nsteps_list) when provided, else fall back to scalar nsteps.
+            _real_steps = getattr(batch_optimizer, "nsteps_list", None)
+            if _real_steps is not None and len(_real_steps) == len(cur_batch_steps):
+                cur_batch_steps = [
+                    s + int(n) for s, n in zip(cur_batch_steps, _real_steps)
+                ]
+            else:
+                if _real_steps is not None:
+                    logger.warning(
+                        "nsteps_list length (%d) != batch size (%d); falling back to scalar nsteps.",
+                        len(_real_steps),
+                        len(cur_batch_steps),
+                    )
+                cur_batch_steps = [s + burst_steps for s in cur_batch_steps]
             failed_indices = getattr(obatch, "failed_indices_list", [])
             failed_reasons = getattr(obatch, "failed_reasons", {})
             over_maxstep_indices = [

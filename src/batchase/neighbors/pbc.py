@@ -61,14 +61,20 @@ def sanitize_pbc_flags(data, pbc: Optional[List[bool]] = None) -> List[bool]:
         pbc = list(pbc)
 
     if hasattr(data, "pbc") and data.pbc is not None:
-        data_pbc = torch.atleast_2d(data.pbc)
-        for i in range(3):
-            if not torch.any(data_pbc[:, i]).item():
-                pbc[i] = False
-            elif torch.all(data_pbc[:, i]).item():
-                pbc[i] = True
-            else:
-                raise RuntimeError(
-                    "Different structures in the batch have different PBC configurations."
-                )
+        data_pbc = torch.atleast_2d(data.pbc).to(torch.bool)
+        if data_pbc.shape[0] == 1:
+            row = data_pbc[0].tolist()
+            pbc = [bool(row[0]), bool(row[1]), bool(row[2])]
+        else:
+            # Combine all 6 any/all reductions into a single GPU->CPU sync.
+            flags = torch.cat([data_pbc.any(dim=0), data_pbc.all(dim=0)]).tolist()
+            for i in range(3):
+                if not flags[i]:
+                    pbc[i] = False
+                elif flags[i + 3]:
+                    pbc[i] = True
+                else:
+                    raise RuntimeError(
+                        "Different structures in the batch have different PBC configurations."
+                    )
     return pbc

@@ -302,16 +302,25 @@ class OptimizableBatch(Optimizable):
             if self._update_mask is not None:
                 self._update_mask[slot_idx] = False
 
+    def _ensure_batch_meta_cache(self) -> None:
+        idx = self.batch_indices
+        if getattr(self, "_batch_meta_key", None) is not idx:
+            self._cached_elem_per_group = torch.bincount(idx)
+            self._cached_batch_size = int(torch.unique(idx).numel())
+            self._batch_meta_key = idx
+
     @property
     def elem_per_group(self):
         # This return value actually represents the number of elements
         # in a group within a batch. Each group corresponds to batch_indices.
         # It will count the number of CELL elements in each group.
-        return torch.bincount(self.batch_indices)
+        self._ensure_batch_meta_cache()
+        return self._cached_elem_per_group
 
     @property
     def batch_size(self):
-        return len(torch.unique(self.batch_indices))
+        self._ensure_batch_meta_cache()
+        return self._cached_batch_size
 
     def check_state(self, batch: Batch, tol: float = 1e-12) -> list[str]:
         """Check for any system changes since last calculation."""
@@ -322,10 +331,23 @@ class OptimizableBatch(Optimizable):
             excluded_properties=set(self.ignored_changes),
         )
 
+    def _has_state_changes(self, batch: Batch, tol: float = 1e-12) -> bool:
+        """Short-circuiting state change check for _predict()."""
+        cached = self._cached_batch
+        if cached is None:
+            return True
+        excluded = self.ignored_changes
+        # Check pos and cell first since they change on every optimization step
+        for prop in ("pos", "cell", "atomic_numbers", "pbc"):
+            if prop in excluded:
+                continue
+            if not torch.allclose(getattr(cached, prop), getattr(batch, prop), atol=tol):
+                return True
+        return False
+
     def _predict(self) -> None:
         """Run prediction if batch has any changes."""
-        system_changes = self.check_state(self.batch)
-        if len(system_changes) > 0:
+        if self._has_state_changes(self.batch):
             if self.backend is not None:
                 # v0.5.0 统一适配层路径：backend 自行构图并调 model.forward(dict)
                 self.torch_results = self.backend.predict(
@@ -433,8 +455,8 @@ class OptimizableBatch(Optimizable):
             positions = positions.to(dtype=self.dtype, device=self.device)
 
         if self.mask_converged and self._update_mask is not None:
-            mask = self.update_mask[self.batch.batch]
-            self.batch.pos[mask] = positions[mask]
+            mask = self.update_mask[self.batch.batch].unsqueeze(-1)
+            self.batch.pos = torch.where(mask, positions, self.batch.pos)
         else:
             self.batch.pos = positions
 
@@ -447,11 +469,36 @@ class OptimizableBatch(Optimizable):
         """Get predicted batch forces."""
         forces = self.get_property("forces", no_numpy=no_numpy)
         if apply_constraint:
-            fixed_idx = torch.where(self.batch.fixed == 1)[0]
             if isinstance(forces, np.ndarray):
-                fixed_idx = fixed_idx.tolist()
-            forces[fixed_idx] = 0.0
+                fixed_idx = torch.where(self.batch.fixed == 1)[0].tolist()
+                forces = forces.copy()
+                forces[fixed_idx] = 0.0
+            else:
+                forces = torch.where(
+                    self.batch.fixed.unsqueeze(-1) == 1,
+                    torch.zeros_like(forces),
+                    forces,
+                )
         return forces.view(-1, 3)
+
+    def get_energies_and_forces(
+        self, apply_constraint: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute energies and forces in a single _predict() pass without duplicate state checks."""
+        self._predict()
+        if "energy" not in self.torch_results:
+            raise PropertyNotImplementedError("energy not present in this calculation")
+        if "forces" not in self.torch_results:
+            raise PropertyNotImplementedError("forces not present in this calculation")
+        energies = self.torch_results["energy"].reshape(-1)
+        forces = self.torch_results["forces"]
+        if apply_constraint:
+            forces = torch.where(
+                self.batch.fixed.unsqueeze(-1) == 1,
+                torch.zeros_like(forces),
+                forces,
+            )
+        return energies, forces.view(-1, 3)
 
     def get_potential_energy(self, **kwargs) -> torch.Tensor | NDArray:
         """Get predicted energy as the sum of all batch energies."""
@@ -523,7 +570,9 @@ class OptimizableBatch(Optimizable):
                     self.batch.pos[pos_update_mask],
                     torch.from_numpy(M).to(self.device).reshape(-1, 3),
                 )
-        self.batch.cell[self.update_mask] = cells[self.update_mask]
+        self.batch.cell = torch.where(
+            self.update_mask.view(-1, 1, 1), cells, self.batch.cell
+        )
 
     def get_volumes(self) -> torch.Tensor:
         """Get a tensor of volumes for each cell in batch"""
@@ -549,7 +598,11 @@ class OptimizableBatch(Optimizable):
         else:
             index = self.batch_indices
             src = (forces.pow(2).sum(dim=1)).sqrt()
-            num_groups = int(index.max().item()) + 1
+            num_groups = (
+                len(self._slot_status)
+                if len(self._slot_status) > 0
+                else int(index.max().item()) + 1
+            )
             out = torch.full(
                 (num_groups,),
                 float('-inf'),
@@ -688,9 +741,14 @@ class OptimizableBatch(Optimizable):
         new_active = (~is_terminal) & (~cell_invalid) & (~nan_f) & (~inf_f) & (~overflow_f) & (~conv_f)
         self._update_mask = new_active
 
-        # If any slot changed to terminal state, sync status to host
-        any_new_failed = (cell_invalid | nan_f | inf_f | overflow_f).any().item()
-        any_new_conv = conv_f.any().item()
+        # Combine the three status checks into a single GPU->CPU sync
+        any_new_failed, any_new_conv, any_active = torch.stack(
+            [
+                (cell_invalid | nan_f | inf_f | overflow_f).any(),
+                conv_f.any(),
+                self._update_mask.any(),
+            ]
+        ).tolist()
 
         if any_new_failed or any_new_conv or (not self.mask_converged):
             status_codes = torch.zeros(n_slots, dtype=torch.int8, device=dev)
@@ -701,8 +759,9 @@ class OptimizableBatch(Optimizable):
             status_codes[cell_invalid] = 5
 
             codes_list = status_codes.cpu().tolist()
+            is_terminal_list = is_terminal.cpu().tolist()
             for i, code in enumerate(codes_list):
-                if is_terminal[i].item():
+                if is_terminal_list[i]:
                     continue
                 if code == 1:
                     self._slot_status[i] = SlotStatus.CONVERGED
@@ -723,7 +782,7 @@ class OptimizableBatch(Optimizable):
                     self._slot_status[i] = SlotStatus.ACTIVE
                     self._slot_reasons.pop(i, None)
 
-        return not torch.any(self._update_mask).item()
+        return not bool(any_active)
 
     def get_atoms_list(self) -> list[Atoms]:
         """Get ase Atoms objects corresponding to the batch"""
@@ -849,6 +908,7 @@ class OptimizableUnitCellBatch(OptimizableBatch):
         self.pressure = scalar_pressure * torch.eye(3, device=self.device)
         self.cell_factor = cell_factor
         self.stress = None
+        self._has_mask = bool((self.mask != 1.0).any().item())
         self._batch_trace = torch.vmap(torch.trace)
         self._batch_diag = torch.vmap(
             lambda x: x * torch.eye(3, device=x.device)
@@ -886,9 +946,11 @@ class OptimizableUnitCellBatch(OptimizableBatch):
             device=self.device,
         )
 
-        # Augmented positions are the self.atoms.positions but without the applied deformation gradient
-        pos[:natoms] = torch.linalg.solve(
-            cur_deform_grad[self.batch.batch, :, :],
+        # Augmented positions are the self.atoms.positions without the applied deformation gradient.
+        # Invert the B (3x3) matrices once instead of solving N_atoms separate 3x3 linear systems.
+        inv_deform_grad = torch.linalg.inv(cur_deform_grad)
+        pos[:natoms] = torch.bmm(
+            inv_deform_grad[self.batch.batch],
             self.batch.pos.view(-1, 3, 1),
         ).view(-1, 3)
         # cell DOFs are the deformation gradient times a scaling factor
@@ -938,21 +1000,24 @@ class OptimizableUnitCellBatch(OptimizableBatch):
         atoms_energy = super().get_potential_energy(**kwargs)
         return atoms_energy + self.pressure[0, 0] * self.get_volumes().sum()
 
-    def get_forces(
-        self, apply_constraint: bool = False, no_numpy: bool = False
-    ) -> torch.Tensor | NDArray:
-        """Get forces and unit cell stress."""
-        stress = self.get_property("stress", no_numpy=True).view(-1, 3, 3)
-        atom_forces = self.get_property("forces", no_numpy=True)
-
+    def _compute_augmented_forces(
+        self,
+        stress: torch.Tensor,
+        atom_forces: torch.Tensor,
+        apply_constraint: bool = False,
+        volumes: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if apply_constraint:
-            fixed_idx = torch.where(self.batch.fixed == 1)[0]
-            atom_forces[fixed_idx] = 0.0
+            atom_forces = torch.where(
+                self.batch.fixed.unsqueeze(-1) == 1,
+                torch.zeros_like(atom_forces),
+                atom_forces,
+            )
 
-        volumes = self.get_volumes().view(-1, 1, 1)
-        # virial = -volumes * stress + self.pressure.view(-1, 3, 3)
+        if volumes is None:
+            volumes = self.get_volumes()
+        volumes = volumes.view(-1, 1, 1)
         virial = -volumes * (stress + self.pressure.view(-1, 3, 3))
-        # print(f'&&& virial0: {virial}')
         cur_deform_grad = self.deform_grad()
         atom_forces = torch.bmm(
             atom_forces.view(-1, 1, 3),
@@ -963,14 +1028,11 @@ class OptimizableUnitCellBatch(OptimizableBatch):
         )
         virial = torch.transpose(virial, dim0=1, dim1=2)
 
-        # print(f'&&& virial1: {virial}')
-
-        # TODO this does not work yet! maybe _batch_trace gives an issue
         if self.hydrostatic_strain:
             virial = self._batch_diag(self._batch_trace(virial) / 3.0)
 
         # Zero out components corresponding to fixed lattice elements
-        if (self.mask != 1.0).any():
+        if self._has_mask:
             virial *= self.mask.view(-1, 3, 3)
 
         if self.constant_volume:
@@ -978,24 +1040,68 @@ class OptimizableUnitCellBatch(OptimizableBatch):
             diagonal -= diagonal.sum(dim=-1, keepdim=True) / 3.0
 
         natoms = self.batch.num_nodes
-        augmented_forces = torch.zeros(
+        augmented_forces = torch.empty(
             (natoms + 3 * len(self.get_cells()), 3),
             device=self.device,
             dtype=atom_forces.dtype,
         )
-        # print(f'&&& atom_forces: {atom_forces}')
-        # print(f'&&& virial2: {virial}')
         augmented_forces[:natoms] = atom_forces.view(-1, 3)
         augmented_forces[natoms:] = virial.view(-1, 3) / self.cell_factor
 
         self.stress = -virial.view(-1, 9) / volumes.view(-1, 1)
+        return augmented_forces
+
+    def get_forces(
+        self, apply_constraint: bool = False, no_numpy: bool = False
+    ) -> torch.Tensor | NDArray:
+        """Get forces and unit cell stress."""
+        self._predict()
+        if self.numpy:
+            self.results = {
+                key: pred.item() if pred.numel() == 1 else pred.cpu().numpy()
+                for key, pred in self.torch_results.items()
+            }
+        else:
+            self.results = self.torch_results
+        if "stress" not in self.torch_results:
+            raise PropertyNotImplementedError("stress not present in this calculation")
+        if "forces" not in self.torch_results:
+            raise PropertyNotImplementedError("forces not present in this calculation")
+
+        stress = self.torch_results["stress"].view(-1, 3, 3)
+        atom_forces = self.torch_results["forces"]
+        augmented_forces = self._compute_augmented_forces(
+            stress, atom_forces, apply_constraint=apply_constraint
+        )
 
         if self.numpy and not no_numpy:
-            augmented_forces = augmented_forces.cpu().numpy()
-
-        # print(f'&&& augmented_forces: {augmented_forces}')
-
+            return augmented_forces.cpu().numpy()
         return augmented_forces
+
+    def get_energies_and_forces(
+        self, apply_constraint: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute objective energies (enthalpy E + PV) and augmented forces in one _predict() pass."""
+        self._predict()
+        if self.numpy:
+            self.results = {
+                key: pred.item() if pred.numel() == 1 else pred.cpu().numpy()
+                for key, pred in self.torch_results.items()
+            }
+        else:
+            self.results = self.torch_results
+        for name in ("energy", "stress", "forces"):
+            if name not in self.torch_results:
+                raise PropertyNotImplementedError(f"{name} not present in this calculation")
+
+        volumes = self.get_volumes()
+        energies = self.torch_results["energy"].reshape(-1) + self.pressure[0, 0] * volumes
+        stress = self.torch_results["stress"].view(-1, 3, 3)
+        atom_forces = self.torch_results["forces"]
+        augmented_forces = self._compute_augmented_forces(
+            stress, atom_forces, apply_constraint=apply_constraint, volumes=volumes
+        )
+        return energies, augmented_forces
 
     def __len__(self):
         return len(self.batch.pos) + 3 * len(self.batch)
@@ -1391,6 +1497,14 @@ class OptimizableFrechetCellBatch(OptimizableBatch):
     def get_potential_energies(self) -> torch.Tensor | NDArray:
         """Get the optimization objective (enthalpy when pressure != 0)."""
         return self.get_enthalpies()
+
+    def get_energies_and_forces(
+        self, apply_constraint: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute enthalpy energies and Fréchet augmented forces in one _predict() pass."""
+        forces = self.get_forces(apply_constraint=apply_constraint, no_numpy=True)
+        energies = self.torch_results["energy"].reshape(-1) + self.pressure[0, 0] * self.get_volumes()
+        return energies, forces
 
     def get_max_stresses(self) -> torch.Tensor | NDArray:
         """Get maximum effective residual stress for each structure."""

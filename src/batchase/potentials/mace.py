@@ -29,9 +29,26 @@ def _atomic_one_hot(atomic_numbers, z_table, device, dtype):
     return one_hot.to(dtype)
 
 
+def _build_z_onehot_lut(z_table, device, dtype):
+    """Prebuild a dense [max_Z + 1, num_classes] one-hot lookup table on target device."""
+    zs = getattr(z_table, "zs", z_table)
+    if not isinstance(zs, (list, tuple)) or len(zs) == 0:
+        return None
+    try:
+        z_ints = [int(z) for z in zs]
+    except (TypeError, ValueError):
+        return None
+    if min(z_ints) < 0 or max(z_ints) > 256:
+        return None
+    lut = torch.zeros((max(z_ints) + 1, len(z_ints)), device=device, dtype=dtype)
+    for idx, z in enumerate(z_ints):
+        lut[z, idx] = 1.0
+    return lut
+
+
 def _swap_edge_rows(edge_index):
     """Swap edge rows so edge_index[0]=sender, edge_index[1]=receiver."""
-    return torch.stack([edge_index[1], edge_index[0]])
+    return edge_index.flip(0)
 
 
 class _GraphView:
@@ -129,6 +146,9 @@ class MACEBatchBackend:
         self.calculator = calculator
         self.model = calculator.models[0]
         self.z_table = calculator.z_table
+        self._z_onehot_lut = _build_z_onehot_lut(
+            self.z_table, self.device, self.dtype
+        )
 
         r_max = getattr(self.model, "r_max", None)
         if r_max is None:
@@ -187,8 +207,8 @@ class MACEBatchBackend:
         return edge_index, unit_shifts, num_neighbors
 
     def _build_inputs(self, pos, cell, natoms, atomic_numbers, batch, ptr):
-        pos = pos.to(self.device).to(self.dtype).clone()
-        cell = cell.to(self.device).to(self.dtype).view(-1, 3).clone()
+        pos = pos.to(device=self.device, dtype=self.dtype).clone()
+        cell = cell.to(device=self.device, dtype=self.dtype).view(-1, 3).clone()
         natoms = natoms.to(self.device)
         atomic_numbers = atomic_numbers.to(self.device)
         batch = batch.to(self.device)
@@ -199,13 +219,27 @@ class MACEBatchBackend:
         )
         edge_index = _swap_edge_rows(edge_index)
         sender = edge_index[0]
-        unit_shifts = unit_shifts.to(self.dtype)
+        if unit_shifts.dtype != self.dtype:
+            unit_shifts = unit_shifts.to(self.dtype)
         cell_b = cell.view(-1, 3, 3)
-        shifts = torch.einsum("be,bec->bc", unit_shifts, cell_b[batch[sender]])
+        edge_cells = torch.index_select(cell_b, 0, torch.index_select(batch, 0, sender))
+        shifts = (unit_shifts.unsqueeze(-1) * edge_cells).sum(dim=1)
 
-        node_attrs = _atomic_one_hot(
-            atomic_numbers, self.z_table, self.device, self.dtype
-        )
+        if (
+            self._z_onehot_lut is not None
+            and atomic_numbers.device == self._z_onehot_lut.device
+            and atomic_numbers.dtype in (torch.int64, torch.int32)
+        ):
+            idx_z = (
+                atomic_numbers
+                if atomic_numbers.dtype == torch.int64
+                else atomic_numbers.long()
+            )
+            node_attrs = torch.index_select(self._z_onehot_lut, 0, idx_z)
+        else:
+            node_attrs = _atomic_one_hot(
+                atomic_numbers, self.z_table, self.device, self.dtype
+            )
         return {
             "positions": pos,
             "cell": cell,
