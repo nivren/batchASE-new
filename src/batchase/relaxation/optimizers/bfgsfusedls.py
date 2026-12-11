@@ -24,6 +24,24 @@ def _debug_enabled() -> bool:
     return logger.isEnabledFor(logging.DEBUG) or logging.getLogger().isEnabledFor(logging.DEBUG)
 
 
+def _ieee_div(a: float, b: float) -> float:
+    """IEEE-754 scalar division matching NumPy/PyTorch (no ZeroDivisionError)."""
+    if b != 0.0:
+        return a / b
+    if a > 0.0:
+        return math.inf
+    if a < 0.0:
+        return -math.inf
+    return math.nan
+
+
+def _ieee_sqrt(x: float) -> float:
+    """IEEE-754 scalar sqrt matching NumPy/PyTorch (negative inputs yield nan)."""
+    if x >= 0.0:
+        return math.sqrt(x)
+    return math.nan
+
+
 class BFGSFusedLS:
     """
     Port of BFGSLineSearch from bfgslinesearch.py, adapted to PyTorch
@@ -1063,6 +1081,28 @@ class LineSearch:
             )
             return stp
 
+        if stp == stx or not (math.isfinite(f) and math.isfinite(g) and math.isfinite(stp)):
+            self.task = "WARNING: ROUNDING ERRORS PREVENT PROGRESS"
+            self.save(
+                (
+                    stage,
+                    ginit,
+                    gtest,
+                    gx,
+                    gy,
+                    finit,
+                    fx,
+                    fy,
+                    stx,
+                    sty,
+                    stmin,
+                    stmax,
+                    width,
+                    width1,
+                )
+            )
+            return stx
+
         stx, sty, stp, gx, fx, gy, fy = self.update(
             stx, fx, gx, sty, fy, gy, stp, f, g, stmin, stmax
         )
@@ -1115,20 +1155,24 @@ class LineSearch:
         return stp
 
     def update(self, stx, fx, gx, sty, fy, gy, stp, fp, gp, stpmin, stpmax):
-        sign = gp * (gx / abs(gx))
+        sign = gp * _ieee_div(gx, abs(gx))
 
         if fp > fx:  # case1
             self.case = 1
-            theta = 3.0 * (fx - fp) / (stp - stx) + gx + gp
+            theta = 3.0 * _ieee_div(fx - fp, stp - stx) + gx + gp
             s = max(abs(theta), abs(gx), abs(gp))
-            gamma = s * math.sqrt((theta / s) ** 2.0 - (gx / s) * (gp / s))
+            gamma = s * _ieee_sqrt(
+                _ieee_div(theta, s) ** 2.0 - _ieee_div(gx, s) * _ieee_div(gp, s)
+            )
             if stp < stx:
                 gamma = -gamma
             p = (gamma - gx) + theta
             q = ((gamma - gx) + gamma) + gp
-            r = p / q
+            r = _ieee_div(p, q)
             stpc = stx + r * (stp - stx)
-            stpq = stx + ((gx / ((fx - fp) / (stp - stx) + gx)) / 2.0) * (stp - stx)
+            stpq = stx + (
+                _ieee_div(gx, _ieee_div(fx - fp, stp - stx) + gx) / 2.0
+            ) * (stp - stx)
             if abs(stpc - stx) < abs(stpq - stx):
                 stpf = stpc
             else:
@@ -1137,16 +1181,18 @@ class LineSearch:
 
         elif sign < 0.0:  # case2
             self.case = 2
-            theta = 3.0 * (fx - fp) / (stp - stx) + gx + gp
+            theta = 3.0 * _ieee_div(fx - fp, stp - stx) + gx + gp
             s = max(abs(theta), abs(gx), abs(gp))
-            gamma = s * math.sqrt((theta / s) ** 2.0 - (gx / s) * (gp / s))
+            gamma = s * _ieee_sqrt(
+                _ieee_div(theta, s) ** 2.0 - _ieee_div(gx, s) * _ieee_div(gp, s)
+            )
             if stp > stx:
                 gamma = -gamma
             p = (gamma - gp) + theta
             q = ((gamma - gp) + gamma) + gx
-            r = p / q
+            r = _ieee_div(p, q)
             stpc = stp + r * (stx - stp)
-            stpq = stp + (gp / (gp - gx)) * (stx - stp)
+            stpq = stp + _ieee_div(gp, gp - gx) * (stx - stp)
             if abs(stpc - stp) > abs(stpq - stp):
                 stpf = stpc
             else:
@@ -1155,22 +1201,22 @@ class LineSearch:
 
         elif abs(gp) < abs(gx):  # case3
             self.case = 3
-            theta = 3.0 * (fx - fp) / (stp - stx) + gx + gp
+            theta = 3.0 * _ieee_div(fx - fp, stp - stx) + gx + gp
             s = max(abs(theta), abs(gx), abs(gp))
-            disc = (theta / s) ** 2.0 - (gx / s) * (gp / s)
-            gamma = s * math.sqrt(disc if disc > 0.0 else 0.0)
+            disc = _ieee_div(theta, s) ** 2.0 - _ieee_div(gx, s) * _ieee_div(gp, s)
+            gamma = s * _ieee_sqrt(disc if disc > 0.0 else 0.0)
             if stp > stx:
                 gamma = -gamma
             p = (gamma - gp) + theta
             q = (gamma + (gx - gp)) + gamma
-            r = p / q
+            r = _ieee_div(p, q)
             if r < 0.0 and gamma != 0.0:
                 stpc = stp + r * (stx - stp)
             elif stp > stx:
                 stpc = stpmax
             else:
                 stpc = stpmin
-            stpq = stp + (gp / (gp - gx)) * (stx - stp)
+            stpq = stp + _ieee_div(gp, gp - gx) * (stx - stp)
 
             if self.bracket:
                 if abs(stpc - stp) < abs(stpq - stp):
@@ -1195,14 +1241,16 @@ class LineSearch:
         else:  # case4
             self.case = 4
             if self.bracket:
-                theta = 3.0 * (fp - fy) / (sty - stp) + gy + gp
+                theta = 3.0 * _ieee_div(fp - fy, sty - stp) + gy + gp
                 s = max(abs(theta), abs(gy), abs(gp))
-                gamma = s * math.sqrt((theta / s) ** 2.0 - (gy / s) * (gp / s))
+                gamma = s * _ieee_sqrt(
+                    _ieee_div(theta, s) ** 2.0 - _ieee_div(gy, s) * _ieee_div(gp, s)
+                )
                 if stp > sty:
                     gamma = -gamma
                 p = (gamma - gp) + theta
                 q = ((gamma - gp) + gamma) + gy
-                r = p / q
+                r = _ieee_div(p, q)
                 stpf = stp + r * (sty - stp)
             elif stp > stx:
                 stpf = stpmax
@@ -1222,13 +1270,16 @@ class LineSearch:
             fx = fp
             gx = gp
 
+        if not math.isfinite(stpf):
+            stpf = 0.5 * (stx + sty) if self.bracket else stx
+
         stp = self.determine_step(stpf)
         return stx, sty, stp, gx, fx, gy, fy
 
     def determine_step(self, stp):
         dr = float(stp) - self.old_stp
         maxsteplength = abs(dr) * self._max_p_norm
-        if maxsteplength >= self.maxstep:
+        if maxsteplength >= self.maxstep and maxsteplength > 0.0:
             dr *= self.maxstep / maxsteplength
         return self.old_stp + dr
 

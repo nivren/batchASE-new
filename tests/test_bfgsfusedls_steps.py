@@ -167,6 +167,53 @@ class TestBFGSFusedLSStepCounting(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             sanitize_pbc_flags(d_mixed)
 
+    def test_linesearch_degenerate_intervals_never_raise_zero_division(self):
+        import math
+        from batchase.relaxation.optimizers.bfgsfusedls import LineSearch
+
+        # 1. Reproduce exact NV crash: bracket=False, stp == stx, fp > fx in step()
+        ls = LineSearch(device="cpu")
+        ls.initialize(
+            xk=None,
+            pk=None,
+            gfk=None,
+            old_fval=-10.0,
+            old_old_fval=None,
+            derphi0=-1.0,
+            max_p_norm=1.0,
+            dim=6,
+        )
+        # Prime state via START call, then invoke step() with stp == stx (0.0) & fp > fx
+        ls.step(1.0, -10.0, -1.0, 0.23, 0.46, ls.xtol, ls.isave, ls.dsave)
+        stp = ls.step(0.0, -9.5, -0.5, 0.23, 0.46, ls.xtol, ls.isave, ls.dsave)
+        self.assertTrue(ls.task.startswith("WARNING"))
+        self.assertTrue(math.isfinite(stp))
+
+        # 2. Direct LineSearch.update() corner cases: stp==stx (cases 1/2/3), sty==stp (case 4),
+        #    gx==0, gp==gx, s==0, and negative rounding discriminant
+        cases = [
+            # case 1: fp > fx with stp == stx
+            (False, 0.5, -10.0, -1.0, 0.5, -10.0, -1.0, 0.5, -9.9, -0.5),
+            # case 2: sign < 0 with stp == stx
+            (False, 0.5, -10.0, -1.0, 0.5, -10.0, -1.0, 0.5, -10.1, 0.5),
+            # case 3: abs(gp) < abs(gx) with stp == stx
+            (False, 0.5, -10.0, -1.0, 0.5, -10.0, -1.0, 0.5, -10.1, -0.2),
+            # case 4: bracket=True with sty == stp
+            (True, 0.0, -10.0, -1.0, 1.0, -10.0, 1.0, 1.0, -10.5, -2.0),
+            # gx == 0.0 and gp == 0.0 (s == 0.0)
+            (False, 0.0, -10.0, 0.0, 0.0, -10.0, 0.0, 1.0, -10.0, 0.0),
+            # gp == gx (secant denominator zero)
+            (False, 0.0, -10.0, -1.0, 0.0, -10.0, -1.0, 1.0, -10.5, -1.0),
+        ]
+        for bracket, stx, fx, gx, sty, fy, gy, stp_in, fp, gp in cases:
+            ls_u = LineSearch(device="cpu")
+            ls_u.maxstep = 0.2
+            ls_u.old_stp = 0.0
+            ls_u._max_p_norm = 1.0
+            ls_u.bracket = bracket
+            out = ls_u.update(stx, fx, gx, sty, fy, gy, stp_in, fp, gp, 1e-8, 50.0)
+            self.assertTrue(math.isfinite(out[2]), f"Non-finite step for case {(bracket, stx, stp_in, fp, gp)}: {out}")
+
 
 if __name__ == "__main__":
     unittest.main()
