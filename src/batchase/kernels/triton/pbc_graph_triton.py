@@ -8,8 +8,13 @@ import torch
 from typing import Optional, List
 
 
+_TRITON_KERNEL_IMPLEMENTED = False
+
+
 def is_triton_available() -> bool:
-    """Check if OpenAI Triton is available in current python environment."""
+    """Check if an operational Triton PBC kernel is available."""
+    if not _TRITON_KERNEL_IMPLEMENTED:
+        return False
     try:
         import triton  # noqa: F401
         return True
@@ -26,6 +31,8 @@ def radius_graph_pbc_triton(
     """
     Triton-accelerated PBC radius graph construction.
     """
-    if not is_triton_available():
-        raise ImportError("Triton package is not installed.")
+    try:
+        import triton  # noqa: F401
+    except ImportError as exc:
+        raise ImportError("Triton package is not installed.") from exc
     raise NotImplementedError("Triton PBC graph kernel implementation placeholder.")

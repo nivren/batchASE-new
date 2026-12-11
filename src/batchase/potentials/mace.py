@@ -79,8 +79,18 @@ class MACEBatchBackend:
         # Process-level FastEq switch in cuequivariance_torch
         try:
             import cuequivariance_torch as cuet
-            cuet.set_fasteq_enabled(use_fasteq)
-            self.cuet_fasteq_active = cuet.fasteq_enabled()
+            if hasattr(cuet, "set_fasteq_enabled"):
+                cuet.set_fasteq_enabled(use_fasteq)
+                self.cuet_fasteq_active = (
+                    cuet.fasteq_enabled() if hasattr(cuet, "fasteq_enabled") else bool(use_fasteq)
+                )
+            else:
+                logger.warning(
+                    "cuequivariance_torch does not provide set_fasteq_enabled(); "
+                    "skipping process-level FastEq toggle (use_fasteq=%s).",
+                    use_fasteq,
+                )
+                self.cuet_fasteq_active = False
         except ImportError:
             self.cuet_fasteq_active = False
 

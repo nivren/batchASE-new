@@ -14,11 +14,21 @@ from ...neighbors.pbc import compute_rep_per_image, sanitize_pbc_flags
 _CUDA_EXT = None
 
 
+def _is_hip_build() -> bool:
+    """Return True when PyTorch is built against ROCm / HIP rather than NVIDIA CUDA."""
+    return getattr(torch.version, "hip", None) is not None
+
+
 def get_cuda_extension():
     """Load or retrieve the CUDA extension."""
     global _CUDA_EXT
     if _CUDA_EXT is not None:
         return _CUDA_EXT
+
+    if _is_hip_build():
+        raise ImportError(
+            "pbc_graph_outer_cuda is a CUDA-only extension and is unavailable on ROCm/HIP."
+        )
 
     try:
         import pbc_graph_outer_cuda as ext
@@ -49,8 +59,8 @@ def get_cuda_extension():
 
 
 def is_cuda_available() -> bool:
-    """Check if CUDA and the CUDA extension are operational."""
-    if not torch.cuda.is_available():
+    """Check if NVIDIA CUDA (non-HIP) and the CUDA extension are operational."""
+    if not torch.cuda.is_available() or _is_hip_build():
         return False
     try:
         get_cuda_extension()

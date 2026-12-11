@@ -95,9 +95,9 @@ def radius_graph_pbc_cpu(
     cell_expand = torch.repeat_interleave(data.cell.to(dtype), num_atoms_per_image_sqr, dim=0)
 
     # Unit cell offsets
-    u0 = torch.arange(-max_rep[0], max_rep[0] + 1, device=device) if pbc[0] else torch.zeros(1, device=device)
-    u1 = torch.arange(-max_rep[1], max_rep[1] + 1, device=device) if pbc[1] else torch.zeros(1, device=device)
-    u2 = torch.arange(-max_rep[2], max_rep[2] + 1, device=device) if pbc[2] else torch.zeros(1, device=device)
+    u0 = torch.arange(-max_rep[0], max_rep[0] + 1, device=device, dtype=torch.long) if pbc[0] else torch.zeros(1, device=device, dtype=torch.long)
+    u1 = torch.arange(-max_rep[1], max_rep[1] + 1, device=device, dtype=torch.long) if pbc[1] else torch.zeros(1, device=device, dtype=torch.long)
+    u2 = torch.arange(-max_rep[2], max_rep[2] + 1, device=device, dtype=torch.long) if pbc[2] else torch.zeros(1, device=device, dtype=torch.long)
 
     u0, u1, u2 = torch.meshgrid(u0, u1, u2, indexing="ij")
     unit_cell_shifts = torch.stack([u0.flatten(), u1.flatten(), u2.flatten()], dim=-1).to(dtype)

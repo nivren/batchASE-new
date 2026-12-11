@@ -65,14 +65,23 @@ def resolve_checkpoint(spec: str, cache_dir: Optional[Path] = None) -> Optional[
     return None
 
 
+#: Built-in MACE-OFF23 names fallback for mace-torch<=0.3.15 where mace_off_urls is not module-level.
+_BUILTIN_MACE_OFF_NAMES = frozenset({"small", "medium", "large"})
+
+
 def _is_known_mace_name(loader: str, spec: str) -> bool:
     """Whether spec is a built-in model name of the given MACE loader family."""
     try:
-        from mace.calculators.foundations_models import mace_mp_urls, mace_off_urls
+        from mace.calculators import foundations_models as fm
     except ImportError:
         return False
-    urls = mace_off_urls if loader == "off" else mace_mp_urls
-    return spec in urls
+    if loader == "off":
+        urls = getattr(fm, "mace_off_urls", None)
+        if urls is not None:
+            return spec in urls
+        return spec in _BUILTIN_MACE_OFF_NAMES
+    urls = getattr(fm, "mace_mp_urls", None)
+    return bool(urls is not None and spec in urls)
 
 
 def validate_model_id(model_id: str) -> Optional[Path]:
