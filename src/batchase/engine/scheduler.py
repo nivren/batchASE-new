@@ -19,7 +19,7 @@ import torch.multiprocessing as mp
 from .worker import Worker
 from .batching import count_structure_atoms, describe_batch, select_structure_files
 from .batch_cache import load_or_build_batch_plan
-from ..utils import ensure_directory
+from ..utils import ensure_directory, format_device_label
 
 logger = logging.getLogger("batchase.engine.scheduler")
 
@@ -446,7 +446,7 @@ class Scheduler:
         logger.info(
             f"Batch plan: mode={plan['batch_mode']}, files={len(self.files)}, "
             f"batches={plan['num_batches']}, active_workers={len(workers)}; "
-            f"devices={self.devices}."
+            f"devices={[format_device_label(device) for device in self.devices]}."
         )
         try:
             self._execute_workers(ctx, workers)
@@ -841,7 +841,7 @@ class Scheduler:
             ])
         lines.extend([
             f" Cluster Throughput: {cluster_struct_rate:.1f} struct-steps/s ({structs_per_min:.1f} structs/min)",
-            f" Active Devices    : {self.devices} ({len(worker_data)} active workers)",
+            f" Active Devices    : {[format_device_label(device) for device in self.devices]} ({len(worker_data)} active workers)",
             f" Batch Planning    : {'fixed' if self.fixed_batch_plan else self.batch_mode}",
         ])
         lines.extend(self._build_final_structure_summary(records, has_stage2))
@@ -881,7 +881,7 @@ class Scheduler:
 
         for worker in sorted(worker_data, key=lambda item: item.get("worker_id", 0)):
             worker_id = worker.get("worker_id", 0)
-            device = worker.get("device", "unknown")
+            device = format_device_label(worker.get("device", "unknown"))
             stages = worker.get("stages", {})
             stage1 = stages.get("press", {})
             stage2 = stages.get("final", {})

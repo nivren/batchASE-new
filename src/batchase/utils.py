@@ -47,6 +47,14 @@ def ensure_directory(path: Union[str, Path]) -> Path:
     return p
 
 
+def format_device_label(device: Union[str, torch.device]) -> str:
+    """Format a torch device for display; map ``cuda:N`` to ``dcu:N`` on ROCm/HIP builds."""
+    label = str(device)
+    if getattr(torch.version, "hip", None) is not None and label.startswith("cuda"):
+        return "dcu" + label[len("cuda"):]
+    return label
+
+
 def collate(data_list: List[BaseData]):
     """Collate PyG data objects with slice indexing."""
     keys = data_list[0].keys()

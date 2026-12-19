@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from ..kernels import get_pbc_graph_kernel
+from ..utils import format_device_label
 from .base import BatchPotential
 
 logger = logging.getLogger("batchase.potentials.mace")
@@ -160,7 +161,7 @@ class MACEBatchBackend:
 
         logger.info(
             "MACEBatchBackend initialized: device=%s dtype=%s r_max=%.2f neighbor=%s enable_cueq=%s use_fasteq=%s compile_mode=%s",
-            self.device,
+            format_device_label(self.device),
             self.dtype,
             self.r_max,
             self.neighbor,

@@ -19,6 +19,7 @@ warnings.filterwarnings("ignore", category=UserWarning, module="e3nn")
 from batchase import Scheduler, ensure_directory, run_baseline
 from batchase.engine.batching import order_structure_files
 from batchase.potentials import validate_model_id
+from batchase.utils import format_device_label
 
 
 def str2bool(v):
@@ -129,7 +130,10 @@ def main():
     fmax1 = args.fmax1 if args.fmax1 is not None else args.fmax
     fmax2 = args.fmax2 if args.fmax2 is not None else args.fmax
 
-    logging.info(f"Target devices: {devices}, Workers: {args.num_workers}, Batch size: {args.batch_size}")
+    logging.info(
+        f"Target devices: {[format_device_label(device) for device in devices]}, "
+        f"Workers: {args.num_workers}, Batch size: {args.batch_size}"
+    )
     logging.info(f"Optimizers: Stage1={args.optimizer1} (filter={args.filter1}, fmax={fmax1}), Stage2={args.optimizer2} (filter={args.filter2}, fmax={fmax2})")
 
     filter1 = None if args.filter1 in ("none", None, "None") else args.filter1

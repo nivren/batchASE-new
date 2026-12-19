@@ -17,7 +17,7 @@ import torch
 from ase.io import read
 
 from ..neighbors import AtomsToGraphs
-from ..utils import data_list_collater, ensure_directory
+from ..utils import data_list_collater, ensure_directory, format_device_label
 from ..potentials import create_backend
 from .batching import build_batch_plan
 from .metrics import merge_stage_metrics
@@ -130,7 +130,7 @@ class Worker:
 
     @property
     def worker_tag(self) -> str:
-        return f"[W{self.worker_id:02d}@{self.device}]"
+        return f"[W{self.worker_id:02d}@{format_device_label(self.device)}]"
 
     def _get_density(self, atoms) -> float:
         """Compute crystal density in g/cm^3."""

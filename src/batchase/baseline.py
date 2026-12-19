@@ -18,7 +18,7 @@ from ase.optimize import BFGS as ASE_BFGS
 from ase.optimize import FIRE as ASE_FIRE
 from ase.optimize.fire2 import FIRE2 as ASE_FIRE2
 
-from .utils import ensure_directory
+from .utils import ensure_directory, format_device_label
 
 logger = logging.getLogger("batchase.baseline")
 
@@ -171,7 +171,10 @@ def run_baseline(
     Run baseline standard ASE relaxation across multiple worker processes.
     """
     devices = devices or ["cuda:0"]
-    logger.info(f"Starting baseline optimization with {num_workers} workers on devices: {devices}")
+    logger.info(
+        f"Starting baseline optimization with {num_workers} workers on devices: "
+        f"{[format_device_label(device) for device in devices]}"
+    )
     output_path = os.path.abspath(output_path)
     ensure_directory(output_path)
 
